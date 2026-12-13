@@ -1,0 +1,123 @@
+/* Tsumu — 本文の描画（小さな Markdown）。
+   すべて一度エスケープしてから組み立てるので、本文の HTML は実行されない。
+   チェックボックスは data-line（本文の行番号）を持ち、押すと本文のその行を書き換える。 */
+
+import { TAG_RE, normTag } from './model.js';
+
+const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+
+function safeUrl(u) {
+  const s = String(u).trim();
+  if (/^(https?:|mailto:)/i.test(s)) return s;
+  if (/^data:image\/(png|jpe?g|gif|webp);base64,/i.test(s)) return s;
+  return null;
+}
+
+/** 1 行ぶんのインライン要素。コードスパンを先に退避してから他を処理する */
+export function inline(src) {
+  const stash = [];
+  const keep = (html) => `\u0000${stash.push(html) - 1}\u0000`;
+  let s = String(src);
+
+  s = s.replace(/`([^`\n]+)`/g, (_, c) => keep(`<code>${esc(c)}</code>`));
+  s = s.replace(/!\[([^\]]*)\]\(([^)\s]+)\)/g, (m, alt, url) => {
+    const u = safeUrl(url);
+    return u ? keep(`<img src="${esc(u)}" alt="${esc(alt)}" loading="lazy">`) : m;
+  });
+  s = s.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (m, text, url) => {
+    const u = safeUrl(url);
+    return u ? keep(`<a href="${esc(u)}" target="_blank" rel="noopener">${esc(text)}</a>`) : m;
+  });
+  s = s.replace(/https?:\/\/[^\s<>()（）「」]+[^\s<>()（）「」.,、。!?！？]/g, (u) =>
+    keep(`<a href="${esc(u)}" target="_blank" rel="noopener">${esc(u.replace(/^https?:\/\//, ''))}</a>`));
+
+  s = esc(s);
+  // esc の後なので、タグの文字は &... にならない範囲（TAG_RE が < > " ' を含まない）で当てる
+  s = s.replace(TAG_RE, (m, pre, t) => {
+    const tag = normTag(t);
+    if (/^\d+$/.test(tag)) return m;
+    return `${pre}<a class="tag" data-tag="${tag}" href="#">#${tag}</a>`;
+  });
+  s = s.replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>');
+  s = s.replace(/(^|[^*])\*([^*\n]+)\*/g, '$1<em>$2</em>');
+  s = s.replace(/~~([^~\n]+)~~/g, '<del>$1</del>');
+  s = s.replace(/==([^=\n]+)==/g, '<mark>$1</mark>');
+
+  return s.replace(/\u0000(\d+)\u0000/g, (_, i) => stash[Number(i)]);
+}
+
+/** 本文全体。返り値は HTML 文字列 */
+export function render(body) {
+  const lines = String(body || '').split('\n');
+  const out = [];
+  let i = 0;
+  let list = null;       // 'ul' | 'ol'
+  let para = [];
+
+  const flushPara = () => {
+    if (para.length) out.push(`<p>${para.map(inline).join('<br>')}</p>`);
+    para = [];
+  };
+  const closeList = () => { if (list) { out.push(`</${list}>`); list = null; } };
+  const openList = (kind) => {
+    flushPara();
+    if (list !== kind) { closeList(); out.push(`<${kind}>`); list = kind; }
+  };
+
+  while (i < lines.length) {
+    const line = lines[i];
+
+    // コードブロック
+    const fence = line.match(/^```\s*([\w+-]*)\s*$/);
+    if (fence) {
+      flushPara(); closeList();
+      const buf = [];
+      i++;
+      while (i < lines.length && !/^```\s*$/.test(lines[i])) buf.push(lines[i++]);
+      i++;
+      out.push(`<pre><code>${esc(buf.join('\n'))}</code></pre>`);
+      continue;
+    }
+
+    let m;
+    if ((m = line.match(/^\s*[-*] \[( |x|X)\] (.*)$/))) {
+      openList('ul');
+      const done = m[1] !== ' ';
+      out.push(`<li class="task${done ? ' done' : ''}"><button class="check" data-line="${i}" aria-pressed="${done}"></button><span>${inline(m[2])}</span></li>`);
+    } else if ((m = line.match(/^\s*[-*+] (.*)$/))) {
+      openList('ul');
+      out.push(`<li>${inline(m[1])}</li>`);
+    } else if ((m = line.match(/^\s*(\d+)[.)] (.*)$/))) {
+      openList('ol');
+      out.push(`<li value="${m[1]}">${inline(m[2])}</li>`);
+    } else if ((m = line.match(/^(#{1,3}) (.+)$/))) {
+      flushPara(); closeList();
+      out.push(`<h${m[1].length + 2}>${inline(m[2])}</h${m[1].length + 2}>`);
+    } else if ((m = line.match(/^> ?(.*)$/))) {
+      flushPara(); closeList();
+      const buf = [m[1]];
+      while (i + 1 < lines.length && /^> ?/.test(lines[i + 1])) buf.push(lines[++i].replace(/^> ?/, ''));
+      out.push(`<blockquote>${buf.map(inline).join('<br>')}</blockquote>`);
+    } else if (/^(-{3,}|\*{3,})\s*$/.test(line)) {
+      flushPara(); closeList();
+      out.push('<hr>');
+    } else if (!line.trim()) {
+      flushPara(); closeList();
+    } else {
+      closeList();
+      para.push(line);
+    }
+    i++;
+  }
+  flushPara(); closeList();
+  return out.join('');
+}
+
+/** チェックボックスの行を反転した本文を返す */
+export function toggleTask(body, lineNo) {
+  const lines = String(body).split('\n');
+  const l = lines[lineNo];
+  if (l == null) return body;
+  lines[lineNo] = l.replace(/^(\s*[-*] \[)( |x|X)(\])/, (_, a, c, b) => a + (c === ' ' ? 'x' : ' ') + b);
+  return lines.join('\n');
+}
