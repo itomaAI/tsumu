@@ -29,11 +29,8 @@ export function threadHtml({ id, byId, graph, memoHtml, icons, isMac }) {
   }
 
   // 中心
+  // 書く場所は上の入力欄に固定（スレッドの中では、そこで書いたものがこのメモへの返信になる）
   out.push(memoHtml(focus, { variant: 'focus', noContext: anc.length > 0 }));
-  out.push(`<div class="reply-box" data-re="${focus.id}">
-      <textarea rows="1" spellcheck="false" placeholder="続きを書く…"></textarea>
-      <div class="composer-bar"><span class="grow"></span><span class="counter"></span>
-      <button class="post" data-act="post-reply" disabled>続ける <kbd>${isMac ? '⌘' : 'Ctrl'}↵</kbd></button></div></div>`);
 
   // 返信の木
   const kids = graph.replies.get(focus.id) || [];

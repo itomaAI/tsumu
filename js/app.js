@@ -101,7 +101,7 @@ function renderTimeline() {
   $('main').classList.toggle('threading', threading);
   if (threading) {
     tl.innerHTML = threadHtml({ id: app.filter.memo, byId: app.memos, graph: app.graph, memoHtml, icons: ICONS, isMac });
-    setupReplyBox();
+    if (app.focusReply) { app.focusReply = false; requestAnimationFrame(() => $('input').focus()); }
     app.freshId = null;
     return;
   }
@@ -144,31 +144,30 @@ function renderTimeline() {
   app.freshId = null;
 }
 
-/** スレッドの「続きを書く」欄。ここで書いたものは中心のメモへの返信になる */
-function setupReplyBox() {
-  const box = document.querySelector('.reply-box');
-  if (!box) return;
-  const ta = box.querySelector('textarea');
-  const btn = box.querySelector('[data-act="post-reply"]');
-  const counter = box.querySelector('.counter');
-  const submit = () => postReply(box.dataset.re, ta);
-  attachEditor(ta, box, { submit, cancel: () => ta.blur() });
-  ta.addEventListener('input', () => {
-    btn.disabled = !ta.value.trim();
-    counter.textContent = ta.value.trim() ? `${countChars(ta.value)} 字` : '';
-  });
-  if (app.focusReply) { app.focusReply = false; requestAnimationFrame(() => ta.focus()); }
+/* 書く場所は上の入力欄ひとつに固定する。スレッドを開いている間は、そこで書いたものが中心のメモへの返信になる
+   （以前はスレッドの中に別の欄を出していたが、書く位置が動くのが落ち着かない、という声で改めた） */
+function replyTarget() {
+  const id = app.filter.memo;
+  return id && !app.replyDetached && app.memos.has(id) ? id : '';
 }
 
-function postReply(parentId, ta) {
-  const body = ta.value.replace(/\s+$/, '').replace(/^\n+/, '');
-  if (!body.trim() || !app.memos.has(parentId)) return;
-  const memo = { ...makeMemo(body), re: parentId };
-  app.memos.set(memo.id, memo);
-  app.store.put(memo);
-  app.freshId = memo.id;
-  app.focusReply = true;        // 続けて書けるように、描き直した後も欄に留まる
-  app.renderAll();
+/** 入力欄の上の「〜への返信」の札。× で返信をやめ、ひとつの投稿として積める（スレッドからは出ない） */
+function renderReplyChip() {
+  const chip = $('reply-chip');
+  const id = replyTarget();
+  const inThread = !!app.filter.memo && app.memos.has(app.filter.memo);
+  $('composer').classList.toggle('replying', !!id);
+  $('post').firstChild.nodeValue = id ? '続ける ' : '積む ';
+  if (id) {
+    const m = app.memos.get(id);
+    chip.innerHTML = `${ICONS.reply}<b>${refLabel(m.createdAt)}</b><span>${esc(excerpt(m.body, 30))}</span><em>への返信</em>` +
+      `<button type="button" data-chip="detach" title="返信にしない（ひとつの投稿として積む）">${ICONS.x}</button>`;
+  } else if (inThread) {
+    chip.innerHTML = `<button type="button" class="reattach" data-chip="attach">${ICONS.reply}このメモへの返信にする</button>`;
+  } else {
+    chip.innerHTML = '';
+  }
+  chip.classList.toggle('hidden', !id && !inThread);
 }
 
 /** 検索語に印を付ける（描いた後の文字だけを相手にする。HTML は壊さない） */
@@ -221,13 +220,14 @@ function renderFilters() {
   if (!noFilter()) chips.push(`<span class="result-count">${visible().length} 件</span>`);
   $('filters').innerHTML = chips.join('');
   $('filters').classList.toggle('hidden', !chips.length);
-  $('input').placeholder = f.tag ? `#${f.tag} に積む…` : app.prompt;
+  $('input').placeholder = replyTarget() ? '続きを書く…' : f.tag ? `#${f.tag} に積む…` : app.prompt;
 }
 
 app.renderAll = function () {
   app.graph = buildGraph(app.memos.values());
   renderSide();
   renderFilters();
+  renderReplyChip();
   if (!app.editing) renderTimeline();
 };
 
@@ -236,6 +236,7 @@ app.renderAll = function () {
    ======================================================== */
 function setFilter(patch, { declare = true } = {}) {
   if (!('memo' in patch)) patch = { ...patch, memo: '' };   // 絞り込みを変えたらスレッドから出る
+  if (patch.memo !== app.filter.memo) app.replyDetached = false;   // 別のスレッドに入ったら、また返信が既定
   Object.assign(app.filter, patch);
   app.limit = PAGE;
   if (patch.day) {
@@ -251,7 +252,7 @@ function setFilter(patch, { declare = true } = {}) {
 
 function pickDay(k) { setFilter({ day: app.filter.day === k ? '' : k }); }
 
-/** スレッドを開く。focusReply なら「続きを書く」欄に入る */
+/** スレッドを開く。focusReply なら入力欄に入る（入力欄はそのまま「続きを書く」欄になる） */
 function openThread(id, { focusReply = false } = {}) {
   if (app.editing) finishEdit(true);
   app.focusReply = focusReply;
@@ -310,17 +311,25 @@ function post() {
   const input = $('input');
   let body = input.value.replace(/\s+$/, '').replace(/^\n+/, '');
   if (!body.trim()) return;
-  if (app.filter.tag && !hasTag({ body }, app.filter.tag)) body += (body.includes('\n') ? '\n' : ' ') + '#' + app.filter.tag;
-  const memo = makeMemo(body);
+  const re = replyTarget();
+  if (!re && app.filter.tag && !hasTag({ body }, app.filter.tag)) body += (body.includes('\n') ? '\n' : ' ') + '#' + app.filter.tag;
+  const memo = re ? { ...makeMemo(body), re } : makeMemo(body);
   app.memos.set(memo.id, memo);
   app.store.put(memo);
   input.value = '';
   onComposerInput();
   app.store.setSecret('draft', '');
-  if (app.filter.day && app.filter.day !== dayKey(memo.createdAt)) app.filter.day = '';
-  if (!matches(memo, parseQuery(app.filter.q))) { app.filter.q = ''; $('q').value = ''; }
   app.freshId = memo.id;
   app.prompt = PROMPTS[Math.floor(Math.random() * PROMPTS.length)];
+  if (app.filter.memo) {
+    // スレッドの中: その場に留まる。積んだものは下の木（返信なら）か、タイムラインに入る
+    app.renderAll();
+    if (!re) toast('ひとつの投稿として積みました');
+    input.focus();
+    return;
+  }
+  if (app.filter.day && app.filter.day !== dayKey(memo.createdAt)) app.filter.day = '';
+  if (!matches(memo, parseQuery(app.filter.q))) { app.filter.q = ''; $('q').value = ''; }
   app.renderAll();
   $('main').scrollTo({ top: 0, behavior: 'smooth' });
   input.focus();
@@ -387,16 +396,11 @@ function onTimelineClick(e) {
     e.preventDefault();
     const id = opener.dataset.ref || opener.dataset.open;
     if (id && id !== app.filter.memo) openThread(id);
-    else if (id) document.querySelector('.reply-box textarea')?.focus();
+    else if (id) $('input').focus();
     return;
   }
   const act0 = e.target.closest('[data-act]')?.dataset.act;
   if (act0 === 'close-thread') { closeThread(); return; }
-  if (act0 === 'post-reply') {
-    const box = e.target.closest('.reply-box');
-    postReply(box.dataset.re, box.querySelector('textarea'));
-    return;
-  }
   const article = e.target.closest('.memo');
   if (!article) return;
   const m = app.memos.get(article.dataset.id);
@@ -426,7 +430,7 @@ function closeThread() {
 
 /** 「このメモを参照して書く」: いま書いている欄（スレッドなら続きの欄、それ以外は入力欄）に [[id]] を差し込む */
 function insertRef(m) {
-  const ta = document.querySelector('.reply-box textarea') || $('input');
+  const ta = $('input');
   const v = ta.value;
   const s = ta.selectionStart ?? v.length;
   const pre = s > 0 && !/\s/.test(v[s - 1]) ? ' ' : '';
@@ -652,6 +656,14 @@ async function boot() {
   onComposerInput();
 
   $('post').onclick = post;
+  $('reply-chip').addEventListener('click', (e) => {
+    const a = e.target.closest('[data-chip]')?.dataset.chip;
+    if (!a) return;
+    app.replyDetached = a === 'detach';
+    renderReplyChip();
+    renderFilters();
+    input.focus();
+  });
   $('btn-tag').onclick = () => insertAtCaret(input, '#');
   $('btn-task').onclick = () => insertAtCaret(input, '- [ ] ', { lineStart: true });
   $('timeline').addEventListener('click', onTimelineClick);

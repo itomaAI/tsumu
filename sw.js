@@ -7,7 +7,7 @@
    - 導入時に全資産を先読みするので、最初の起動からオフラインで開ける
    - GitHub API と gist の raw: 一切触らない（同期データを掴むと古い本文で上書きしうる） */
 
-const VERSION = '2026-12-13.2';          /* デプロイのたびに上げる */
+const VERSION = '2026-12-13.3';          /* デプロイのたびに上げる */
 const SHELL = 'tsumu-shell-' + VERSION;
 
 const SHELL_ASSETS = [
