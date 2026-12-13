@@ -85,14 +85,19 @@ export async function runSync(app) {
 /* ========================================================
    書き出し・読み込み
    ======================================================== */
+/** 書き出しの Markdown。参照 [[id]] と返信先は「YYYY-MM-DD HH:MM」に置き換える（見出しがそのまま目印になる） */
 function toMarkdown(memos) {
   const list = [...memos].sort((a, b) => a.createdAt - b.createdAt);
+  const byId = new Map(list.map((m) => [m.id, m]));
+  const label = (id) => (byId.has(id) ? `（${stamp(byId.get(id).createdAt)}）` : '（消えたメモ）');
   const out = ['# Tsumu', ''];
   let cur = null;
   for (const m of list) {
     const k = dayKey(m.createdAt);
     if (k !== cur) { out.push(`## ${k}`, ''); cur = k; }
-    out.push(`### ${timeLabel(m.createdAt)}${m.pinned ? ' 📌' : ''}`, '', m.body, '');
+    out.push(`### ${timeLabel(m.createdAt)}${m.pinned ? '（ピン）' : ''}`, '');
+    if (m.re) out.push(`> ↳ ${label(m.re)} への返信`, '');
+    out.push(m.body.replace(/\[\[([0-9a-z]{6,24})\]\]/g, (_, id) => `→${label(id)}`), '');
   }
   return out.join('\n');
 }

@@ -1,12 +1,13 @@
 /* Tsumu — 画面の実体。
    正は保存層（Itera では VFS、単体では IndexedDB）。画面はメモリ上の Map を描き、保存は後から追いつく。 */
 
-import { makeMemo, dayKey, dayHeading, timeLabel, stamp, extractTags, tagTree, parseQuery, matches, countChars, hasTag } from './model.js';
+import { makeMemo, dayKey, dayHeading, timeLabel, stamp, extractTags, tagTree, parseQuery, matches, countChars, hasTag, buildGraph, refLabel, excerpt } from './model.js';
 import { createStore } from './store.js';
-import { render, toggleTask } from './render.js';
+import { render, toggleTask, setResolver } from './render.js';
 import { ICONS, paintIcons } from './icons.js';
 import { countByDay, renderStats, renderHeat, renderCal, renderTags } from './side.js';
 import { openSettings, runSync, applyAppearance, syncLabel } from './settings.js';
+import { threadHtml } from './thread.js';
 import * as gistCodec from './gist.js';
 
 const DATA_DIR = 'user/appdata/tsumu';
@@ -28,15 +29,18 @@ const now = new Date();
 export const app = {
   store: null,
   memos: new Map(),
+  graph: { replies: new Map(), backlinks: new Map() },
   meta: { tombstones: {} },
-  filter: { q: '', tag: '', day: '' },
+  filter: { q: '', tag: '', day: '', memo: '' },   // memo = スレッド表示の中心
   ym: [now.getFullYear(), now.getMonth()],
   collapsed: new Set(),
   limit: PAGE,
   editing: null,
   freshId: null,
+  focusReply: false,
   syncing: false
 };
+setResolver((id) => app.memos.get(id) || null);
 
 /* ========================================================
    描画
@@ -55,14 +59,35 @@ function visible() {
   return list.sort((a, b) => b.createdAt - a.createdAt);
 }
 
-function memoHtml(m, { dateInTime = false } = {}) {
+/**
+ * 1 枚のメモ。variant: 'timeline'（既定）| 'ancestor' | 'focus' | 'reply' | 'backlink'
+ * noContext: 返信先の行（↳ …）を出さない（スレッドの中では上下の並びがそれを示すので）
+ */
+function memoHtml(m, { dateInTime = false, variant = 'timeline', noContext = false } = {}) {
   const edited = m.updatedAt - m.createdAt > 60000;
-  const title = `作成 ${stamp(m.createdAt)}${edited ? `\n更新 ${stamp(m.updatedAt)}` : ''}`;
-  const t = dateInTime ? `${new Date(m.createdAt).getMonth() + 1}/${new Date(m.createdAt).getDate()}` : timeLabel(m.createdAt);
-  return `<article class="memo${m.pinned ? ' pinned' : ''}${m.id === app.freshId ? ' fresh' : ''}" data-id="${m.id}">
-    <div class="time" title="${title}">${t}</div><div class="rail"></div>
-    <div class="body">${render(m.body)}</div>
+  const title = `作成 ${stamp(m.createdAt)}${edited ? `\n更新 ${stamp(m.updatedAt)}` : ''}\nクリックでスレッドを開く`;
+  const inThread = variant !== 'timeline';
+  const t = dateInTime || inThread ? refLabel(m.createdAt) : timeLabel(m.createdAt);
+
+  let context = '';
+  if (m.re && !noContext) {
+    const p = app.memos.get(m.re);
+    context = `<a class="reply-to" href="#" data-open="${m.re}">${ICONS.reply}<b>${p ? refLabel(p.createdAt) : '消えたメモ'}</b><span>${p ? esc(excerpt(p.body, 40)) : ''}</span></a>`;
+  }
+  let links = '';
+  if (variant !== 'focus' && variant !== 'reply') {   // 木の中では子がすぐ下に並ぶので、数は要らない
+    const nr = (app.graph.replies.get(m.id) || []).length;
+    const nb = (app.graph.backlinks.get(m.id) || []).length;
+    if (nr || nb) {
+      links = `<a class="links" href="#" data-open="${m.id}">${nr ? `${ICONS.reply}<span>返信 ${nr}</span>` : ''}${nb ? `${ICONS.link}<span>参照 ${nb}</span>` : ''}</a>`;
+    }
+  }
+  return `<article class="memo v-${variant}${m.pinned ? ' pinned' : ''}${m.id === app.freshId ? ' fresh' : ''}" data-id="${m.id}">
+    <a class="time" href="#" data-open="${m.id}" title="${title}">${t}</a><div class="rail"></div>
+    <div class="body">${context}${render(m.body)}${links}</div>
     <div class="actions">
+      <button class="icon-btn small" data-act="reply" title="続きを書く（返信）">${ICONS.reply}</button>
+      <button class="icon-btn small" data-act="link" title="このメモを参照して書く">${ICONS.link}</button>
       <button class="icon-btn small" data-act="pin" title="${m.pinned ? 'ピンを外す' : 'ピン留め'}">${ICONS.pin}</button>
       <button class="icon-btn small" data-act="edit" title="編集（ダブルクリック）">${ICONS.edit}</button>
       <button class="icon-btn small" data-act="copy" title="本文をコピー">${ICONS.copy}</button>
@@ -72,6 +97,14 @@ function memoHtml(m, { dateInTime = false } = {}) {
 
 function renderTimeline() {
   const tl = $('timeline');
+  const threading = !!app.filter.memo;
+  $('main').classList.toggle('threading', threading);
+  if (threading) {
+    tl.innerHTML = threadHtml({ id: app.filter.memo, byId: app.memos, graph: app.graph, memoHtml, icons: ICONS, isMac });
+    setupReplyBox();
+    app.freshId = null;
+    return;
+  }
   const list = visible();
   if (!app.memos.size) {
     tl.innerHTML = `<div class="blank"><div class="mark">${ICONS.mark}</div>まだ何も積まれていません。<br>最初のひとつを、上の欄に。</div>`;
@@ -109,6 +142,33 @@ function renderTimeline() {
   tl.innerHTML = html.join('');
   highlight(tl, parseQuery(app.filter.q).terms);
   app.freshId = null;
+}
+
+/** スレッドの「続きを書く」欄。ここで書いたものは中心のメモへの返信になる */
+function setupReplyBox() {
+  const box = document.querySelector('.reply-box');
+  if (!box) return;
+  const ta = box.querySelector('textarea');
+  const btn = box.querySelector('[data-act="post-reply"]');
+  const counter = box.querySelector('.counter');
+  const submit = () => postReply(box.dataset.re, ta);
+  attachEditor(ta, box, { submit, cancel: () => ta.blur() });
+  ta.addEventListener('input', () => {
+    btn.disabled = !ta.value.trim();
+    counter.textContent = ta.value.trim() ? `${countChars(ta.value)} 字` : '';
+  });
+  if (app.focusReply) { app.focusReply = false; requestAnimationFrame(() => ta.focus()); }
+}
+
+function postReply(parentId, ta) {
+  const body = ta.value.replace(/\s+$/, '').replace(/^\n+/, '');
+  if (!body.trim() || !app.memos.has(parentId)) return;
+  const memo = { ...makeMemo(body), re: parentId };
+  app.memos.set(memo.id, memo);
+  app.store.put(memo);
+  app.freshId = memo.id;
+  app.focusReply = true;        // 続けて書けるように、描き直した後も欄に留まる
+  app.renderAll();
 }
 
 /** 検索語に印を付ける（描いた後の文字だけを相手にする。HTML は壊さない） */
@@ -165,15 +225,17 @@ function renderFilters() {
 }
 
 app.renderAll = function () {
+  app.graph = buildGraph(app.memos.values());
   renderSide();
   renderFilters();
   if (!app.editing) renderTimeline();
 };
 
 /* ========================================================
-   絞り込みと「戻る」
+   絞り込み・スレッドと「戻る」
    ======================================================== */
 function setFilter(patch, { declare = true } = {}) {
+  if (!('memo' in patch)) patch = { ...patch, memo: '' };   // 絞り込みを変えたらスレッドから出る
   Object.assign(app.filter, patch);
   app.limit = PAGE;
   if (patch.day) {
@@ -189,19 +251,33 @@ function setFilter(patch, { declare = true } = {}) {
 
 function pickDay(k) { setFilter({ day: app.filter.day === k ? '' : k }); }
 
+/** スレッドを開く。focusReply なら「続きを書く」欄に入る */
+function openThread(id, { focusReply = false } = {}) {
+  if (app.editing) finishEdit(true);
+  app.focusReply = focusReply;
+  setFilter({ memo: id });
+}
+
+function routeOf(f) {
+  const p = new URLSearchParams();
+  if (f.memo) p.set('memo', f.memo);
+  else {
+    if (f.tag) p.set('tag', f.tag);
+    if (f.day) p.set('day', f.day);
+  }
+  return p.toString() ? `?${p}` : '?view=all';
+}
+
 let lastRoute = null;
 function declareRoute() {
-  const p = new URLSearchParams();
-  if (app.filter.tag) p.set('tag', app.filter.tag);
-  if (app.filter.day) p.set('day', app.filter.day);
-  const route = p.toString() ? `?${p}` : '?view=all';
+  const route = routeOf(app.filter);
   if (route === lastRoute) return;
   lastRoute = route;
   if (hasHostNav()) {
     try { window.MetaOS.nav.declare(route); } catch (e) { /* 申告できなくても画面は動く */ }
     return;
   }
-  // 単体ホスト: 自分で History に積む。URL にも出すので ?tag=… をそのままブックマークできる
+  // 単体ホスト: 自分で History に積む。URL にも出すので ?tag=… や ?memo=… をそのままブックマークできる
   try {
     const url = route === '?view=all' ? location.pathname : location.pathname + route;
     if (history.state?.tsumu === undefined) history.replaceState({ tsumu: route }, '', url);
@@ -213,11 +289,11 @@ function hasHostNav() { return !!(window.MetaOS?.nav && typeof window.MetaOS.nav
 
 function applyRoute(uri) {
   const p = new URLSearchParams(String(uri || '').split('?')[1] || '');
-  const tag = p.get('tag') || '';
-  const day = p.get('day') || '';
-  lastRoute = (tag || day) ? `?${new URLSearchParams(Object.entries({ tag, day }).filter(([, v]) => v))}` : '?view=all';
-  if (tag === app.filter.tag && day === app.filter.day) return;
-  setFilter({ tag, day }, { declare: false });
+  const next = { tag: p.get('tag') || '', day: p.get('day') || '', memo: p.get('memo') || '' };
+  lastRoute = routeOf(next);
+  const f = app.filter;
+  if (next.tag === f.tag && next.day === f.day && next.memo === f.memo) return;
+  setFilter(next, { declare: false });
 }
 
 /* ========================================================
@@ -257,6 +333,7 @@ function removeMemo(m) {
     app.store.remove(m);
     app.meta.tombstones = { ...app.meta.tombstones, [m.id]: Date.now() };
     app.store.setMeta({ tombstones: app.meta.tombstones });
+    if (app.filter.memo === m.id) { setFilter({ memo: '' }); return; }   // 開いていたスレッドの中心を消した
     app.renderAll();
   };
   if (el) { el.classList.add('leaving'); setTimeout(doIt, 220); } else doIt();
@@ -304,6 +381,22 @@ function onTimelineClick(e) {
   if (e.target.id === 'more') { app.limit += PAGE; renderTimeline(); return; }
   const tag = e.target.closest('a.tag');
   if (tag) { e.preventDefault(); setFilter({ tag: tag.dataset.tag }); return; }
+  // 参照（[[id]]）・返信先・時刻・「返信 n」は、どれもそのメモのスレッドを開く
+  const opener = e.target.closest('a.ref, [data-open]');
+  if (opener && !e.target.closest('.memo.editing textarea')) {
+    e.preventDefault();
+    const id = opener.dataset.ref || opener.dataset.open;
+    if (id && id !== app.filter.memo) openThread(id);
+    else if (id) document.querySelector('.reply-box textarea')?.focus();
+    return;
+  }
+  const act0 = e.target.closest('[data-act]')?.dataset.act;
+  if (act0 === 'close-thread') { closeThread(); return; }
+  if (act0 === 'post-reply') {
+    const box = e.target.closest('.reply-box');
+    postReply(box.dataset.re, box.querySelector('textarea'));
+    return;
+  }
   const article = e.target.closest('.memo');
   if (!article) return;
   const m = app.memos.get(article.dataset.id);
@@ -313,14 +406,35 @@ function onTimelineClick(e) {
     app.renderAll();
     return;
   }
-  const act = e.target.closest('[data-act]')?.dataset.act;
+  const act = act0;
   if (!act || !m) return;
-  if (act === 'pin') { touch(m, { pinned: !m.pinned }); app.renderAll(); }
+  if (act === 'reply') openThread(m.id, { focusReply: true });
+  else if (act === 'link') insertRef(m);
+  else if (act === 'pin') { touch(m, { pinned: !m.pinned }); app.renderAll(); }
   else if (act === 'edit') startEdit(article);
   else if (act === 'copy') copyText(m.body);
   else if (act === 'delete') removeMemo(m);
   else if (act === 'save') finishEdit(true);
   else if (act === 'cancel') finishEdit(false);
+}
+
+/** スレッドから出る。来た道（履歴）があれば戻る */
+function closeThread() {
+  if (app.editing) finishEdit(true);
+  setFilter({ memo: '' });
+}
+
+/** 「このメモを参照して書く」: いま書いている欄（スレッドなら続きの欄、それ以外は入力欄）に [[id]] を差し込む */
+function insertRef(m) {
+  const ta = document.querySelector('.reply-box textarea') || $('input');
+  const v = ta.value;
+  const s = ta.selectionStart ?? v.length;
+  const pre = s > 0 && !/\s/.test(v[s - 1]) ? ' ' : '';
+  ta.focus();
+  ta.setRangeText(`${pre}[[${m.id}]] `, s, ta.selectionEnd ?? s, 'end');
+  ta.dispatchEvent(new Event('input'));
+  if (ta.id === 'input') $('main').scrollTo({ top: 0, behavior: 'smooth' });
+  toast(`${refLabel(m.createdAt)} のメモを参照に入れました`);
 }
 
 async function copyText(text) {
@@ -349,28 +463,52 @@ function attachEditor(ta, host, { submit, cancel }) {
   const box = document.createElement('div');
   box.className = 'suggest hidden';
   host.append(box);
+  // 候補は { html, text }。text は置き換える文字列、span は置き換える範囲
   let items = [], on = 0, span = null;
 
   const close = () => { box.classList.add('hidden'); items = []; };
-  const update = () => {
-    const before = ta.value.slice(0, ta.selectionStart);
-    const m = before.match(/(^|[\s(（「])#([^\s#]*)$/u);
-    if (!m) return close();
-    const q = m[2].toLowerCase();
-    items = allTags().filter(([t]) => t.toLowerCase().includes(q) && t.toLowerCase() !== q).slice(0, 8);
-    if (!items.length) return close();
-    span = [ta.selectionStart - m[2].length, ta.selectionStart];
+  const show = () => {
     on = 0;
-    box.innerHTML = items.map(([t, n], i) => `<div class="${i === on ? 'on' : ''}" data-i="${i}">#${esc(t)}<span>${n}</span></div>`).join('');
+    box.innerHTML = items.map((it, i) => `<div class="${i === on ? 'on' : ''}" data-i="${i}">${it.html}</div>`).join('');
     const hr = host.getBoundingClientRect(), tr = ta.getBoundingClientRect();
     box.style.left = (tr.left - hr.left) + 'px';
     box.style.top = (tr.bottom - hr.top + 4) + 'px';
     box.classList.remove('hidden');
   };
+  const update = () => {
+    const caret = ta.selectionStart;
+    const before = ta.value.slice(0, caret);
+    // [[ … ] → メモを探して参照を入れる（日本語入力の ［［ も受ける）
+    const r = before.match(/(?:\[\[|［［)([^\]］\n]*)$/u);
+    if (r) {
+      const pq = parseQuery(r[1]);
+      const self = app.editing;
+      const focus = app.filter.memo;
+      const list = [...app.memos.values()]
+        .filter((m) => m.id !== self && matches(m, pq))
+        .sort((a, b) => (b.id === focus) - (a.id === focus) || b.createdAt - a.createdAt)
+        .slice(0, 8);
+      if (!list.length) return close();
+      items = list.map((m) => ({
+        html: `<b class="when">${refLabel(m.createdAt)}</b><em>${esc(excerpt(m.body, 34))}</em>`,
+        text: `[[${m.id}]] `
+      }));
+      span = [caret - r[0].length, caret];
+      return show();
+    }
+    // # … → タグ
+    const m = before.match(/(^|[\s(（「])#([^\s#]*)$/u);
+    if (!m) return close();
+    const q = m[2].toLowerCase();
+    const tags = allTags().filter(([t]) => t.toLowerCase().includes(q) && t.toLowerCase() !== q).slice(0, 8);
+    if (!tags.length) return close();
+    items = tags.map(([t, n]) => ({ html: `#${esc(t)}<span>${n}</span>`, text: t + ' ' }));
+    span = [caret - m[2].length, caret];
+    show();
+  };
   const paint = () => [...box.children].forEach((d, i) => d.classList.toggle('on', i === on));
   const accept = (i) => {
-    const [t] = items[i];
-    ta.setRangeText(t + ' ', span[0], span[1], 'end');
+    ta.setRangeText(items[i].text, span[0], span[1], 'end');
     close();
     ta.dispatchEvent(new Event('input'));
     ta.focus();
@@ -529,7 +667,11 @@ async function boot() {
   let qTimer = null;
   $('q').addEventListener('input', () => {
     clearTimeout(qTimer);
-    qTimer = setTimeout(() => { app.filter.q = $('q').value; app.limit = PAGE; renderFilters(); renderTimeline(); }, 120);
+    qTimer = setTimeout(() => {
+      app.filter.q = $('q').value; app.limit = PAGE;
+      if (app.filter.memo && app.filter.q.trim()) { setFilter({ memo: '' }); return; }   // 探し始めたらスレッドから出る
+      renderFilters(); renderTimeline();
+    }, 120);
   });
   $('q').addEventListener('keydown', (e) => {
     if (e.key === 'Escape') { $('q').value = ''; app.filter.q = ''; renderFilters(); renderTimeline(); $('q').blur(); }
@@ -548,6 +690,7 @@ async function boot() {
     if (typing || e.isComposing || document.querySelector('.overlay')) return;
     if (e.key === '/') { e.preventDefault(); $('q').focus(); }
     else if (e.key === 'n' || e.key === 'Enter') { e.preventDefault(); input.focus(); }
+    else if (e.key === 'Escape' && app.filter.memo) closeThread();
     else if (e.key === 'Escape' && !noFilter()) { $('q').value = ''; setFilter({ q: '', tag: '', day: '' }); }
   });
   document.addEventListener('click', (e) => {
@@ -569,7 +712,7 @@ async function boot() {
       window.MetaOS.system.on('nav_changed', (st) => applyRoute(st?.current?.uri || ''));
       const st = await window.MetaOS.nav.state();
       const uri = st?.current?.uri || '';
-      if (uri.includes('tag=') || uri.includes('day=')) applyRoute(uri);
+      if (/[?&](tag|day|memo)=/.test(uri)) applyRoute(uri);
     } catch (e) { /* 申告できなくても画面は動く */ }
   } else {
     window.addEventListener('popstate', () => applyRoute(location.search));

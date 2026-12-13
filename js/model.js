@@ -129,6 +129,66 @@ export function matches(memo, pq) {
   return true;
 }
 
+/* ---------- つながり ----------
+   返信 … memo.re（親の id。1 つだけ）。木になる（ルーマンの Folgezettel）
+   参照 … 本文の [[id]]。多対多。指された側から見ると「被参照」 */
+export const LINK_RE = /\[\[([0-9a-z]{6,24})\]\]/g;
+
+export function linksOf(body) {
+  const out = new Set();
+  for (const m of stripCode(body).matchAll(LINK_RE)) out.add(m[1]);
+  return [...out];
+}
+
+/** 被参照と返信の索引。memos が変わるたびに作り直す（数千件でも数 ms） */
+export function buildGraph(memos) {
+  const replies = new Map();   // id -> [memo]（古い順）
+  const backlinks = new Map(); // id -> [memo]（新しい順）
+  for (const m of memos) {
+    if (m.re) {
+      if (!replies.has(m.re)) replies.set(m.re, []);
+      replies.get(m.re).push(m);
+    }
+    for (const id of linksOf(m.body)) {
+      if (id === m.id) continue;
+      if (!backlinks.has(id)) backlinks.set(id, []);
+      backlinks.get(id).push(m);
+    }
+  }
+  for (const l of replies.values()) l.sort((a, b) => a.createdAt - b.createdAt);
+  for (const l of backlinks.values()) l.sort((a, b) => b.createdAt - a.createdAt);
+  return { replies, backlinks };
+}
+
+/** 祖先（根から順に）。親が消えていれば、そこで止まる。循環にも耐える */
+export function ancestorsOf(memo, byId) {
+  const out = [];
+  const seen = new Set([memo.id]);
+  let cur = memo;
+  while (cur.re && !seen.has(cur.re)) {
+    seen.add(cur.re);
+    const p = byId.get(cur.re);
+    if (!p) { out.unshift({ missing: cur.re }); break; }
+    out.unshift(p);
+    cur = p;
+  }
+  return out;
+}
+
+/** 参照の見出し: 「12/13 14:27」。今年でなければ年も */
+export function refLabel(ts) {
+  const d = new Date(ts);
+  const y = d.getFullYear() === new Date().getFullYear() ? '' : `${d.getFullYear()}/`;
+  return `${y}${d.getMonth() + 1}/${d.getDate()} ${timeLabel(ts)}`;
+}
+
+/** 一覧用の冒頭（記法を落として 1 行に） */
+export function excerpt(body, n = 40) {
+  const s = stripCode(body).replace(LINK_RE, '').replace(/[#>*`~=_\-\[\]()!]/g, ' ').replace(/\s+/g, ' ').trim();
+  const a = [...s];
+  return a.length > n ? a.slice(0, n).join('') + '…' : s;
+}
+
 export function countChars(body) {
   return [...String(body || '').replace(/\s/g, '')].length;
 }

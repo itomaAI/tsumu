@@ -19,7 +19,13 @@ const API = 'https://api.github.com/gists';
 const MAX_FILE_BYTES = 900 * 1000;
 const DESCRIPTION = 'Tsumu — micro memos';
 
-const OPEN_RE = /^<!-- tsumu id=(\S+) c=(\d+) u=(\d+)(?: p=1)? -->$/;
+// 印の属性: id・c（作成）・u（更新）は必須。p=1（ピン）と re=（返信先）は任意。順は問わない（足しても古い版が読める）
+const OPEN_RE = /^<!-- tsumu id=(\S+) c=(\d+) u=(\d+)((?: [a-z]+=\S+)*) -->$/;
+function attrsOf(s) {
+  const o = {};
+  for (const m of String(s || '').matchAll(/ ([a-z]+)=(\S+)/g)) o[m[1]] = m[2];
+  return o;
+}
 const CLOSE = '<!-- /tsumu -->';
 
 /* 本文の中に印と同じ形の行があっても壊れないよう、その行だけ先頭に \ を 1 つ足して書く（読むときに 1 つ外す） */
@@ -31,7 +37,7 @@ export function encodeMonth(month, memos) {
   const sorted = [...memos].sort((a, b) => a.createdAt - b.createdAt || (a.id < b.id ? -1 : 1));
   const head = `# ${month}\n\n`;
   return head + sorted.map((m) =>
-    `<!-- tsumu id=${m.id} c=${m.createdAt} u=${m.updatedAt}${m.pinned ? ' p=1' : ''} -->\n${escBody(m.body)}\n${CLOSE}\n`
+    `<!-- tsumu id=${m.id} c=${m.createdAt} u=${m.updatedAt}${m.pinned ? ' p=1' : ''}${m.re ? ` re=${m.re}` : ''} -->\n${escBody(m.body)}\n${CLOSE}\n`
   ).join('\n');
 }
 
@@ -42,12 +48,13 @@ export function decodeMonth(text) {
   for (const line of lines) {
     if (!cur) {
       const m = line.match(OPEN_RE);
-      if (m) cur = { id: m[1], createdAt: Number(m[2]), updatedAt: Number(m[3]), pinned: / p=1 -->$/.test(line), lines: [] };
+      if (m) cur = { id: m[1], createdAt: Number(m[2]), updatedAt: Number(m[3]), attrs: attrsOf(m[4]), lines: [] };
       continue;
     }
     if (line === CLOSE) {
       const memo = { id: cur.id, body: cur.lines.join('\n'), createdAt: cur.createdAt, updatedAt: cur.updatedAt };
-      if (cur.pinned) memo.pinned = true;
+      if (cur.attrs.p === '1') memo.pinned = true;
+      if (cur.attrs.re) memo.re = cur.attrs.re;
       out.push(memo);
       cur = null;
       continue;
@@ -158,7 +165,8 @@ export async function syncGist(p) {
     }
     const remoteChanged = l.base === undefined ? r.updatedAt !== l.updatedAt : r.updatedAt !== l.base;
     if (!remoteChanged) continue;                         // 向こうは前回のまま（こちらの変更は後で送る）
-    if (!changedHere(l) || (l.body === r.body && !!l.pinned === !!r.pinned)) {
+    const same = l.body === r.body && !!l.pinned === !!r.pinned && (l.re || '') === (r.re || '');
+    if (!changedHere(l) || same) {
       memos.set(id, { ...r, base: r.updatedAt }); onPut(memos.get(id));   // こちらは手付かず（か、同じ中身）
       st.pulled++;
       continue;
@@ -169,6 +177,7 @@ export async function syncGist(p) {
       id: newId(lose.updatedAt), createdAt: lose.createdAt, updatedAt: Date.now(),
       body: `${lose.body}\n\n#tsumu/競合 （${stamp(lose.updatedAt)} に${loseWhere}で書いた版）`
     };
+    if (lose.re) copy.re = lose.re;
     memos.set(copy.id, copy); onPut(copy);
     memos.set(id, { ...win, base: r.updatedAt }); onPut(memos.get(id));   // base は向こうの版（win が l ならこの後送る）
     st.conflicts++;

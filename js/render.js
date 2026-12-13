@@ -2,7 +2,11 @@
    すべて一度エスケープしてから組み立てるので、本文の HTML は実行されない。
    チェックボックスは data-line（本文の行番号）を持ち、押すと本文のその行を書き換える。 */
 
-import { TAG_RE, normTag } from './model.js';
+import { TAG_RE, normTag, refLabel, excerpt } from './model.js';
+
+/* 参照 [[id]] の相手を引く関数。画面側が setResolver で渡す（無ければ「見つからない」扱い） */
+let resolveMemo = () => null;
+export function setResolver(fn) { resolveMemo = fn; }
 
 const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
@@ -20,6 +24,12 @@ export function inline(src) {
   let s = String(src);
 
   s = s.replace(/`([^`\n]+)`/g, (_, c) => keep(`<code>${esc(c)}</code>`));
+  s = s.replace(/\[\[([0-9a-z]{6,24})\]\]/g, (_, id) => {
+    const m = resolveMemo(id);
+    return keep(m
+      ? `<a class="ref" href="#" data-ref="${id}" title="${esc(excerpt(m.body, 80))}">${refLabel(m.createdAt)}</a>`
+      : `<a class="ref missing" href="#" data-ref="${id}" title="見つからないメモ（消えたか、まだ同期されていない）">消えたメモ</a>`);
+  });
   s = s.replace(/!\[([^\]]*)\]\(([^)\s]+)\)/g, (m, alt, url) => {
     const u = safeUrl(url);
     return u ? keep(`<img src="${esc(u)}" alt="${esc(alt)}" loading="lazy">`) : m;
