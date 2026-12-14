@@ -428,17 +428,21 @@ function closeThread() {
   setFilter({ memo: '' });
 }
 
-/** 「このメモを参照して書く」: いま書いている欄（スレッドなら続きの欄、それ以外は入力欄）に [[id]] を差し込む */
+/** 「このメモを参照して書く」: いま書いている欄に [[id]] を差し込む。
+    メモを編集中ならその欄（古いメモに、後から参照を足すため）、そうでなければ上の入力欄 */
 function insertRef(m) {
-  const ta = $('input');
+  const editing = app.editing && document.querySelector(`.memo[data-id="${app.editing}"] textarea`);
+  if (editing && app.editing === m.id) return;             // 自分自身は指さない
+  const ta = editing || $('input');
   const v = ta.value;
   const s = ta.selectionStart ?? v.length;
   const pre = s > 0 && !/\s/.test(v[s - 1]) ? ' ' : '';
-  ta.focus();
+  ta.focus({ preventScroll: !!editing });
   ta.setRangeText(`${pre}[[${m.id}]] `, s, ta.selectionEnd ?? s, 'end');
   ta.dispatchEvent(new Event('input'));
-  if (ta.id === 'input') $('main').scrollTo({ top: 0, behavior: 'smooth' });
-  toast(`${refLabel(m.createdAt)} のメモを参照に入れました`);
+  if (editing) editing.closest('.memo').scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+  else $('main').scrollTo({ top: 0, behavior: 'smooth' });
+  toast(`${refLabel(m.createdAt)} のメモへの参照を${editing ? '編集中のメモに' : ''}入れました`);
 }
 
 async function copyText(text) {
