@@ -4,7 +4,7 @@
   "description": "思ったことを、積み上げていくメモ。",
   "lang": "ja",
   "dir": "auto",
-  "id": "./",
+  "id": "/tsumu/",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",
