@@ -56,22 +56,41 @@ export function inline(src) {
   return s.replace(/\u0000(\d+)\u0000/g, (_, i) => stash[Number(i)]);
 }
 
-/** 本文全体。返り値は HTML 文字列 */
+/** 本文全体。返り値は HTML 文字列。
+    箇条書きは行頭の字下げで入れ子にする（空白 2 つ＝1 段。タブは空白 2 つと数える）。
+    子のリストは親の <li> の中に入れるので、親の <li> は次の兄弟が来るまで閉じない */
 export function render(body) {
   const lines = String(body || '').split('\n');
   const out = [];
   let i = 0;
-  let list = null;       // 'ul' | 'ol'
   let para = [];
+  const stack = [];      // 開いているリスト { kind: 'ul'|'ol', indent, li }（外側から順）
 
   const flushPara = () => {
     if (para.length) out.push(`<p>${para.map(inline).join('<br>')}</p>`);
     para = [];
   };
-  const closeList = () => { if (list) { out.push(`</${list}>`); list = null; } };
-  const openList = (kind) => {
+  const closeTop = () => {
+    const t = stack.pop();
+    if (t.li) out.push('</li>');
+    out.push(`</${t.kind}>`);
+  };
+  const closeList = () => { while (stack.length) closeTop(); };
+  const widthOf = (ws) => ws.replace(/\t/g, '  ').length;
+  const listItem = (indent, kind, attrs, html) => {
     flushPara();
-    if (list !== kind) { closeList(); out.push(`<${kind}>`); list = kind; }
+    while (stack.length && stack[stack.length - 1].indent > indent) closeTop();
+    let top = stack[stack.length - 1];
+    if (top && top.indent === indent && top.kind !== kind) { closeTop(); top = stack[stack.length - 1]; }
+    if (!top || top.indent < indent) {
+      out.push(`<${kind}>`);              // 新しい段（親の <li> が開いていれば、その中に入る）
+      top = { kind, indent, li: false };
+      stack.push(top);
+    } else if (top.li) {
+      out.push('</li>');                   // 同じ段の兄弟
+    }
+    out.push(`<li${attrs}>${html}`);
+    top.li = true;
   };
 
   while (i < lines.length) {
@@ -90,16 +109,14 @@ export function render(body) {
     }
 
     let m;
-    if ((m = line.match(/^\s*[-*] \[( |x|X)\] (.*)$/))) {
-      openList('ul');
-      const done = m[1] !== ' ';
-      out.push(`<li class="task${done ? ' done' : ''}"><button class="check" data-line="${i}" aria-pressed="${done}"></button><span>${inline(m[2])}</span></li>`);
-    } else if ((m = line.match(/^\s*[-*+] (.*)$/))) {
-      openList('ul');
-      out.push(`<li>${inline(m[1])}</li>`);
-    } else if ((m = line.match(/^\s*(\d+)[.)] (.*)$/))) {
-      openList('ol');
-      out.push(`<li value="${m[1]}">${inline(m[2])}</li>`);
+    if ((m = line.match(/^([ \t]*)[-*+] \[( |x|X)\] (.*)$/))) {
+      const done = m[2] !== ' ';
+      listItem(widthOf(m[1]), 'ul', ` class="task${done ? ' done' : ''}"`,
+        `<div class="task-line"><button class="check" data-line="${i}" aria-pressed="${done}"></button><span>${inline(m[3])}</span></div>`);
+    } else if ((m = line.match(/^([ \t]*)[-*+] (.*)$/))) {
+      listItem(widthOf(m[1]), 'ul', '', inline(m[2]));
+    } else if ((m = line.match(/^([ \t]*)(\d+)[.)] (.*)$/))) {
+      listItem(widthOf(m[1]), 'ol', ` value="${m[2]}"`, inline(m[3]));
     } else if ((m = line.match(/^(#{1,3}) (.+)$/))) {
       flushPara(); closeList();
       out.push(`<h${m[1].length + 2}>${inline(m[2])}</h${m[1].length + 2}>`);

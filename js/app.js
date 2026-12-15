@@ -363,7 +363,11 @@ function startEdit(article) {
   app.editing = m.id;
   article.classList.add('editing');
   const body = article.querySelector('.body');
-  body.innerHTML = `<textarea spellcheck="false"></textarea><div class="edit-bar"><button class="ghost" data-act="cancel">やめる <kbd>Esc</kbd></button><button class="solid" data-act="save">保存 <kbd>${isMac ? '⌘' : 'Ctrl'}↵</kbd></button></div>`;
+  body.innerHTML = `<textarea spellcheck="false"></textarea><div class="edit-bar">` +
+    `<button class="icon-btn small shift-btn touch-only" data-act="outdent" title="段を上げる（Shift+Tab）">${ICONS.outdent}</button>` +
+    `<button class="icon-btn small shift-btn touch-only" data-act="indent" title="段を下げる（Tab）">${ICONS.indent}</button>` +
+    `<span class="grow"></span>` +
+    `<button class="ghost" data-act="cancel">やめる <kbd>Esc</kbd></button><button class="solid" data-act="save">保存 <kbd>${isMac ? '⌘' : 'Ctrl'}↵</kbd></button></div>`;
   const ta = body.querySelector('textarea');
   ta.value = m.body;
   attachEditor(ta, article, { submit: () => finishEdit(true), cancel: () => finishEdit(false) });
@@ -419,6 +423,10 @@ function onTimelineClick(e) {
   else if (act === 'copy') copyText(m.body);
   else if (act === 'delete') removeMemo(m);
   else if (act === 'save') finishEdit(true);
+  else if (act === 'indent' || act === 'outdent') {
+    const ta = article.querySelector('textarea');
+    if (ta) shiftByButton(ta, act === 'indent' ? 1 : -1);
+  }
   else if (act === 'cancel') finishEdit(false);
 }
 
@@ -538,28 +546,69 @@ function attachEditor(ta, host, { submit, cancel }) {
     }
     if (e.key === 'Enter' && modKey(e)) { e.preventDefault(); submit(); return; }
     if (e.key === 'Escape') { e.preventDefault(); cancel(); return; }
+    if (e.key === 'Tab' && !modKey(e) && !e.altKey) {
+      // 箇条書きの段を上げ下げする。箇条書きの行が無ければ、Tab は既定のまま（次の要素へ移る）
+      if (shiftLines(ta, e.shiftKey ? -1 : 1)) e.preventDefault();
+      return;
+    }
     if (e.key === 'Enter' && !e.shiftKey) continueList(ta, e);
   });
   requestAnimationFrame(() => autosize(ta));
 }
 
-/** 箇条書き・番号・チェックリストの中で Enter を押すと、次の行にも印を付ける。空の項目なら印を外す */
+/** 箇条書き・番号・チェックリストの中で Enter を押すと、次の行にも印を付ける。
+    空の項目で押すと、字下げがあれば 1 段上げ、無ければ印を外す（アウトライナーと同じ） */
 function continueList(ta, e) {
   const s = ta.selectionStart, v = ta.value;
   if (s !== ta.selectionEnd) return;
   const ls = v.lastIndexOf('\n', s - 1) + 1;
   const line = v.slice(ls, s);
-  const m = line.match(/^(\s*)([-*+] \[[ xX]\] |[-*+] |(\d+)[.)] )/);
+  const m = line.match(/^([ \t]*)([-*+] \[[ xX]\] |[-*+] |(\d+)[.)] )/);
   if (!m) return;
   e.preventDefault();
   if (line.trim() === m[2].trim()) {
-    ta.setRangeText('', ls, s, 'end');
+    if (m[1]) ta.setRangeText(line.replace(/^( {1,2}|\t)/, ''), ls, s, 'end');
+    else ta.setRangeText('', ls, s, 'end');
   } else {
     let marker = m[2].replace(/\[[xX]\]/, '[ ]');
     if (m[3]) marker = (Number(m[3]) + 1) + marker.slice(m[3].length);
     ta.setRangeText('\n' + m[1] + marker, s, s, 'end');
   }
   ta.dispatchEvent(new Event('input'));
+}
+
+/** 選んだ行（カーソルのある行）のうち、箇条書きの行だけを 1 段下げる（dir=1）／上げる（dir=-1）。
+    1 段 = 空白 2 つ。箇条書きの行が 1 つも無ければ何もせず false を返す */
+const LIST_LINE = /^[ \t]*([-*+] \[[ xX]\] |[-*+] |\d+[.)] )/;
+function shiftLines(ta, dir) {
+  const v = ta.value;
+  const s = ta.selectionStart, e = ta.selectionEnd;
+  const ls = v.lastIndexOf('\n', s - 1) + 1;
+  const endAt = e > s && v[e - 1] === '\n' ? e - 1 : e;      // 次の行の頭まで選んでいたら、その行は含めない
+  let le = v.indexOf('\n', endAt);
+  if (le < 0) le = v.length;
+  const lines = v.slice(ls, le).split('\n');
+  if (!lines.some((l) => LIST_LINE.test(l))) return false;
+  let first = 0, total = 0;
+  const next = lines.map((l, i) => {
+    if (!LIST_LINE.test(l)) return l;
+    const nl = dir > 0 ? '  ' + l : l.replace(/^( {1,2}|\t)/, '');
+    const d = nl.length - l.length;
+    if (i === 0) first = d;
+    total += d;
+    return nl;
+  });
+  ta.setRangeText(next.join('\n'), ls, le, 'select');
+  const ns = Math.max(ls, s + first);
+  ta.setSelectionRange(ns, s === e ? ns : Math.max(ns, e + total));
+  ta.dispatchEvent(new Event('input'));
+  return true;
+}
+
+/** 段の上げ下げボタン（触る画面向け。キーボードの Tab が無いので） */
+function shiftByButton(ta, dir) {
+  if (!shiftLines(ta, dir)) toast('箇条書きの行で使えます');
+  ta.focus();
 }
 
 let draftTimer = null;
@@ -670,6 +719,10 @@ async function boot() {
   });
   $('btn-tag').onclick = () => insertAtCaret(input, '#');
   $('btn-task').onclick = () => insertAtCaret(input, '- [ ] ', { lineStart: true });
+  $('btn-outdent').onclick = () => shiftByButton(input, -1);
+  $('btn-indent').onclick = () => shiftByButton(input, 1);
+  // 段の上げ下げボタンは、押しても欄からフォーカスを奪わない（触る画面でキーボードが閉じて開き直すのを避ける）
+  document.addEventListener('pointerdown', (e) => { if (e.target.closest('.shift-btn')) e.preventDefault(); });
   $('timeline').addEventListener('click', onTimelineClick);
   $('timeline').addEventListener('dblclick', (e) => {
     const article = e.target.closest('.memo');

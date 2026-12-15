@@ -18,6 +18,8 @@ export const ICONS = {
   dot: P('<circle cx="12" cy="12" r="2.5"/>'),
   hash: P('<path d="M5 9h14M5 15h14M10 4l-2 16M16 4l-2 16"/>'),
   checkbox: P('<rect x="4" y="4" width="16" height="16" rx="4"/><path d="M8.5 12.5l2.5 2.5 4.5-5"/>'),
+  indent: P('<path d="M4 6h16M11 12h9M11 18h9"/><path d="M4 10l3 2.5L4 15"/>'),
+  outdent: P('<path d="M4 6h16M11 12h9M11 18h9"/><path d="M7 10l-3 2.5L7 15"/>'),
   reply: P('<path d="M9 7L4 12l5 5"/><path d="M4 12h10a6 6 0 0 1 6 6v1"/>'),
   link: P('<path d="M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1"/><path d="M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1"/>'),
   quote: P('<path d="M7 7h4v4c0 3-2 5-4 6M14 7h4v4c0 3-2 5-4 6"/>')
