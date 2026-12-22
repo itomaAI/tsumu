@@ -559,7 +559,8 @@ function attachEditor(ta, host, { submit, cancel }) {
   });
 
   ta.addEventListener('input', () => { autosize(ta); update(); });
-  ta.addEventListener('blur', () => setTimeout(close, 120));
+  // 下の # ボタンなどを押すと、一度フォーカスが外れてすぐ戻る。戻っていたら閉じない（開いた候補が一瞬で消えるため）
+  ta.addEventListener('blur', () => setTimeout(() => { if (document.activeElement !== ta) close(); }, 120));
   ta.addEventListener('keydown', (e) => {
     if (e.isComposing || e.keyCode === 229) return;          // 変換中の Enter は確定のためのもの
     if (items.length && !box.classList.contains('hidden')) {
