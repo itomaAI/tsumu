@@ -34,6 +34,7 @@ export const app = {
   filter: { q: '', tag: '', day: '', memo: '' },   // memo = スレッド表示の中心
   ym: [now.getFullYear(), now.getMonth()],
   collapsed: new Set(),
+  unfolded: new Set(),   // 開いた長いメモ（覚えるのはこの画面の間だけ）
   limit: PAGE,
   editing: null,
   freshId: null,
@@ -59,6 +60,21 @@ function visible() {
   return list.sort((a, b) => b.createdAt - a.createdAt);
 }
 
+const FOLD_CHARS = 400;   // これ以上の字数（空白・改行を除く。入力欄の「n 字」と同じ数え方）で折りたたむ
+const foldLabel = (open, chars) => (open ? 'たたむ' : `続きを読む（${chars} 字）`);
+
+/** その場で開け閉めする（一覧は描き直さないので、読んでいる位置が動かない） */
+function toggleFold(article, m) {
+  const open = !app.unfolded.has(m.id);
+  if (open) app.unfolded.add(m.id); else app.unfolded.delete(m.id);
+  article.querySelector('.fold').classList.toggle('closed', !open);
+  const btn = article.querySelector('.fold-btn');
+  btn.textContent = foldLabel(open, countChars(m.body));
+  btn.setAttribute('aria-expanded', String(open));
+  // 長い本文の末尾でたたむと、メモが画面の上へ消える。そのときだけ頭まで戻す
+  if (!open && article.getBoundingClientRect().top < 0) article.scrollIntoView({ block: 'center' });
+}
+
 /**
  * 1 枚のメモ。variant: 'timeline'（既定）| 'ancestor' | 'focus' | 'reply' | 'backlink'
  * noContext: 返信先の行（↳ …）を出さない（スレッドの中では上下の並びがそれを示すので）
@@ -82,9 +98,16 @@ function memoHtml(m, { dateInTime = false, variant = 'timeline', noContext = fal
       links = `<a class="links" href="#" data-open="${m.id}">${nr ? `${ICONS.reply}<span>返信 ${nr}</span>` : ''}${nb ? `${ICONS.link}<span>参照 ${nb}</span>` : ''}</a>`;
     }
   }
+  // 長いメモは畳む。スレッドの中心と検索中は畳まない（読みに来た本文・当たった語を隠さないため）
+  const chars = countChars(m.body);
+  const foldable = chars >= FOLD_CHARS && variant !== 'focus' && !app.filter.q.trim();
+  const open = app.unfolded.has(m.id);
+  const content = foldable
+    ? `<div class="fold${open ? '' : ' closed'}">${render(m.body)}</div><button class="fold-btn" data-act="fold" aria-expanded="${open}">${foldLabel(open, chars)}</button>`
+    : render(m.body);
   return `<article class="memo v-${variant}${m.pinned ? ' pinned' : ''}${m.id === app.freshId ? ' fresh' : ''}" data-id="${m.id}">
     <a class="time" href="#" data-open="${m.id}" title="${title}">${t}</a><div class="rail"></div>
-    <div class="body">${context}${render(m.body)}${links}</div>
+    <div class="body">${context}${content}${links}</div>
     <div class="actions">
       <button class="icon-btn small" data-act="reply" title="続きを書く（返信）">${ICONS.reply}</button>
       <button class="icon-btn small" data-act="link" title="このメモを参照して書く">${ICONS.link}</button>
@@ -416,7 +439,8 @@ function onTimelineClick(e) {
   }
   const act = act0;
   if (!act || !m) return;
-  if (act === 'reply') openThread(m.id, { focusReply: true });
+  if (act === 'fold') toggleFold(article, m);
+  else if (act === 'reply') openThread(m.id, { focusReply: true });
   else if (act === 'link') insertRef(m);
   else if (act === 'pin') { touch(m, { pinned: !m.pinned }); app.renderAll(); }
   else if (act === 'edit') startEdit(article);
